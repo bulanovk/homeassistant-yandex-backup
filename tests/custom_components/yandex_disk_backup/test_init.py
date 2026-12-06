@@ -12,6 +12,7 @@ from custom_components.yandex_disk_backup import (
     async_unload_entry,
 )
 from custom_components.yandex_disk_backup.backup import (
+    YandexDiskBackupAgent,
     async_get_backup_agents,
     async_register_backup_agents_listener,
 )
@@ -49,19 +50,13 @@ async def test_async_setup_entry(hass: HomeAssistant):
     config_entry.async_on_unload = Mock()
     config_entry.async_on_state_change = Mock(return_value=Mock())
 
-    # Mock async_forward_entry_setups
-    with patch.object(
-        hass.config_entries,
-        "async_forward_entry_setups",
-        new=AsyncMock(return_value=True),
-    ):
-        result = await async_setup_entry(hass, config_entry)
+    result = await async_setup_entry(hass, config_entry)
 
-        assert result is True
-        assert DOMAIN in hass.data
-        config_entry.async_on_unload.assert_called_once()
-        config_entry.async_on_state_change.assert_called_once()
-        hass.config_entries.async_forward_entry_setups.assert_called_once()
+    assert result is True
+    assert DOMAIN in hass.data
+    assert isinstance(hass.data[DOMAIN][config_entry.entry_id], YandexDiskBackupAgent)
+    config_entry.async_on_unload.assert_called_once()
+    config_entry.async_on_state_change.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -77,53 +72,28 @@ async def test_async_setup_entry_stores_runtime_data(hass: HomeAssistant):
     config_entry.async_on_unload = Mock()
     config_entry.async_on_state_change = Mock(return_value=Mock())
 
-    with patch.object(
-        hass.config_entries,
-        "async_forward_entry_setups",
-        new=AsyncMock(return_value=True),
-    ):
-        await async_setup_entry(hass, config_entry)
+    await async_setup_entry(hass, config_entry)
 
-        assert config_entry.runtime_data == config_entry.data
+    assert config_entry.runtime_data == config_entry.data
 
 
 @pytest.mark.asyncio
 async def test_async_unload_entry(hass: HomeAssistant):
-    """Test config entry unload."""
+    """Test config entry unload closes and removes the agent."""
     config_entry = Mock(spec=ConfigEntry)
     config_entry.entry_id = "test_entry_id"
-    config_entry.data = {
-        CONF_TOKEN: "test_token",
-        CONF_BACKUP_FOLDER: "/Home Assistant Backups",
-    }
+    agent = Mock()
+    agent.async_close = AsyncMock()
+    listener = Mock()
+    hass.data[DOMAIN] = {config_entry.entry_id: agent}
+    hass.data[DATA_BACKUP_AGENT_LISTENERS] = [listener]
 
-    # Mock async_unload_platforms to return True
-    with patch.object(
-        hass.config_entries, "async_unload_platforms", new=AsyncMock(return_value=True)
-    ):
-        result = await async_unload_entry(hass, config_entry)
+    result = await async_unload_entry(hass, config_entry)
 
-        assert result is True
-        hass.config_entries.async_unload_platforms.assert_called_once()
-
-
-@pytest.mark.asyncio
-async def test_async_unload_entry_failure(hass: HomeAssistant):
-    """Test config entry unload failure."""
-    config_entry = Mock(spec=ConfigEntry)
-    config_entry.entry_id = "test_entry_id"
-    config_entry.data = {
-        CONF_TOKEN: "test_token",
-        CONF_BACKUP_FOLDER: "/Home Assistant Backups",
-    }
-
-    # Mock async_unload_platforms to return False
-    with patch.object(
-        hass.config_entries, "async_unload_platforms", new=AsyncMock(return_value=False)
-    ):
-        result = await async_unload_entry(hass, config_entry)
-
-        assert result is False
+    assert result is True
+    agent.async_close.assert_awaited_once()
+    assert hass.data[DOMAIN] == {}
+    listener.assert_called_once()
 
 
 def test_async_register_backup_agents_listener(hass: HomeAssistant):
@@ -145,88 +115,18 @@ def test_async_register_backup_agents_listener(hass: HomeAssistant):
 @pytest.mark.asyncio
 async def test_async_get_backup_agents(hass: HomeAssistant):
     """Test getting backup agents."""
-    # Create mock config entries
-    config_entry1 = Mock(spec=ConfigEntry)
-    config_entry1.entry_id = "entry1"
-    config_entry1.runtime_data = {CONF_TOKEN: "token1"}
-    config_entry1.unique_id = "unique1"
+    agents = [Mock(), Mock()]
+    hass.data[DOMAIN] = dict(zip(("entry1", "entry2"), agents))
 
-    config_entry2 = Mock(spec=ConfigEntry)
-    config_entry2.entry_id = "entry2"
-    config_entry2.runtime_data = {CONF_TOKEN: "token2"}
-    config_entry2.unique_id = "unique2"
-
-    # Mock async_loaded_entries
-    with patch.object(
-        hass.config_entries,
-        "async_loaded_entries",
-        return_value=[config_entry1, config_entry2],
-    ):
-        agents = await async_get_backup_agents(hass)
-
-        assert len(agents) == 2
-        # agent_id is prefixed with DOMAIN, uses translated name (default: "Yandex Disk")
-        assert agents[0].agent_id.startswith(f"{DOMAIN}.")
-        assert agents[1].agent_id.startswith(f"{DOMAIN}.")
-        # Verify unique_id is stored correctly in agent
-        assert agents[0].unique_id == "unique1"
-        assert agents[1].unique_id == "unique2"
+    assert await async_get_backup_agents(hass) == agents
 
 
 @pytest.mark.asyncio
 async def test_async_get_backup_agents_empty(hass: HomeAssistant):
     """Test getting backup agents when none are loaded."""
-    with patch.object(hass.config_entries, "async_loaded_entries", return_value=[]):
-        agents = await async_get_backup_agents(hass)
+    hass.data[DOMAIN] = {}
 
-        assert len(agents) == 0
-
-
-@pytest.mark.asyncio
-async def test_async_setup_entry_forward_entry_fails(hass: HomeAssistant):
-    """Test config entry setup when forward entry setup fails."""
-    from homeassistant.config_entries import ConfigEntry
-
-    config_entry = Mock(spec=ConfigEntry)
-    config_entry.entry_id = "test_entry_id"
-    config_entry.data = {
-        CONF_TOKEN: "test_token",
-        CONF_BACKUP_FOLDER: "/Home Assistant Backups",
-    }
-    config_entry.unique_id = "test_unique_id"
-    config_entry.async_on_unload = Mock()
-    config_entry.async_on_state_change = Mock(return_value=Mock())
-
-    # Mock async_forward_entry_setups to raise an exception
-    with patch.object(
-        hass.config_entries,
-        "async_forward_entry_setups",
-        new=AsyncMock(side_effect=Exception("Setup failed")),
-    ):
-        with pytest.raises(Exception, match="Setup failed"):
-            await async_setup_entry(hass, config_entry)
-
-
-@pytest.mark.asyncio
-async def test_async_unload_entry_unload_fails(hass: HomeAssistant):
-    """Test config entry unload when async_unload_platforms fails."""
-    from homeassistant.config_entries import ConfigEntry
-
-    config_entry = Mock(spec=ConfigEntry)
-    config_entry.entry_id = "test_entry_id"
-    config_entry.data = {
-        CONF_TOKEN: "test_token",
-        CONF_BACKUP_FOLDER: "/Home Assistant Backups",
-    }
-
-    # Mock async_unload_platforms to raise an exception
-    with patch.object(
-        hass.config_entries,
-        "async_unload_platforms",
-        new=AsyncMock(side_effect=Exception("Unload failed")),
-    ):
-        with pytest.raises(Exception, match="Unload failed"):
-            await async_unload_entry(hass, config_entry)
+    assert await async_get_backup_agents(hass) == []
 
 
 def _oauth_entry(expires_in_days):
@@ -299,10 +199,6 @@ async def test_oauth_entry_success_stores_manager(hass: HomeAssistant):
     entry = _oauth_entry(expires_in_days=60)
     with patch("custom_components.yandex_disk_backup.async_get_clientsession"), patch(
         "custom_components.yandex_disk_backup.YandexOAuthClient"
-    ), patch.object(
-        hass.config_entries,
-        "async_forward_entry_setups",
-        new=AsyncMock(return_value=True),
     ):
         assert await async_setup_entry(hass, entry) is True
     assert isinstance(entry.runtime_data[RUNTIME_TOKEN_MANAGER], TokenManager)
@@ -334,11 +230,7 @@ async def test_oauth_entry_uses_builtin_client(hass: HomeAssistant):
     entry = _oauth_entry(expires_in_days=60)
     with patch("custom_components.yandex_disk_backup.async_get_clientsession"), patch(
         "custom_components.yandex_disk_backup.YandexOAuthClient"
-    ) as cls, patch.object(
-        hass.config_entries,
-        "async_forward_entry_setups",
-        new=AsyncMock(return_value=True),
-    ):
+    ) as cls:
         assert await async_setup_entry(hass, entry) is True
     assert cls.call_args.args[1] == APP_CLIENT_ID
 

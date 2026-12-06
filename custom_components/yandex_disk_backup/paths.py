@@ -49,6 +49,13 @@ def make_unique_id(uid: str, storage_mode: str, folder: str) -> str:
     return f"{uid}:{storage_mode}:{slugify(folder)}"
 
 
+def folder_for_mode(storage_mode: str, data: Mapping[str, Any]) -> str:
+    """Return the folder an entry uses in the given storage mode."""
+    if storage_mode == STORAGE_MODE_APP_FOLDER:
+        return str(data.get(CONF_INSTANCE_FOLDER, ""))
+    return str(data.get(CONF_BACKUP_FOLDER, DEFAULT_BACKUP_FOLDER))
+
+
 def resolve_base_path(config: Mapping[str, Any]) -> str:
     """Return the base folder path for the given config entry data."""
     if config.get(CONF_STORAGE_MODE) == STORAGE_MODE_APP_FOLDER:

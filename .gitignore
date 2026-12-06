@@ -3,6 +3,7 @@ __pycache__
 .venv/**
 venv/**
 htmlcov
+.coverage
 nul
 .mypy_cache
 coverage.json

@@ -7,7 +7,7 @@ from collections.abc import Callable
 from datetime import datetime
 from typing import Any, AsyncIterator
 
-
+import aiohttp
 from yadisk import AsyncClient
 from yadisk.exceptions import (
     InsufficientStorageError,
@@ -17,48 +17,29 @@ from yadisk.exceptions import (
     YaDiskError,
 )
 
-from homeassistant.components.backup import AgentBackup, BackupAgent  # type: ignore[attr-defined]
+from homeassistant.components.backup import (  # type: ignore[attr-defined]
+    AgentBackup,
+    BackupAgent,
+    BackupNotFound,
+)
 from homeassistant.components.backup.agent import (  # type: ignore[import-not-found]
     BackupAgentError,
     BackupAgentUnreachableError,
 )
-
-try:
-    from homeassistant.components.backup.util import suggested_filename  # type: ignore[import-not-found]
-except ImportError:
-    # Fallback for older Home Assistant versions
-    def suggested_filename(backup: AgentBackup) -> str:  # type: ignore[misc]
-        """Generate a filename for a backup.
-
-        Args:
-            backup: The AgentBackup object
-
-        Returns:
-            A filename for the backup
-        """
-        # Use backup.name as the filename, or a timestamp-based name
-        name = backup.name
-        if not name.endswith((".tar", ".tar.gz")):
-            # Add .tar extension if not present
-            name = f"{name}.tar"
-        return name
-
-
+from homeassistant.components.backup.util import suggested_filename  # type: ignore[import-not-found]
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.typing import ConfigType
 
 from .const import (
     CHUNK_SIZE,
-    CONF_BACKUP_FOLDER,
     CONF_TOKEN,
     DATA_BACKUP_AGENT_LISTENERS,
-    DEFAULT_BACKUP_FOLDER,
     DOMAIN,
     RUNTIME_TOKEN_MANAGER,
     _LOGGER,
 )
-from .token_manager import TokenRefreshError
+from .token_manager import TokenNetworkError, TokenRefreshError
 from .paths import InvalidPathError, join_filename, resolve_base_path
 from .storage import FolderIsFileError, async_ensure_folder
 
@@ -74,11 +55,7 @@ async def async_get_backup_agents(
     Returns:
         List of YandexDiskBackupAgent instances
     """
-    entries = hass.config_entries.async_loaded_entries(DOMAIN)
-    return [
-        YandexDiskBackupAgent(hass, entry.runtime_data, entry.unique_id or "")
-        for entry in entries
-    ]
+    return list(hass.data[DOMAIN].values())
 
 
 @callback
@@ -110,7 +87,9 @@ def async_register_backup_agents_listener(  # pylint: disable=unused-argument
     return remove_listener
 
 
-class YandexDiskBackupAgent(BackupAgent):
+class YandexDiskBackupAgent(
+    BackupAgent
+):  # pylint: disable=too-many-instance-attributes
     """Yandex Disk backup agent for Home Assistant."""
 
     domain = "yandex_disk_backup"
@@ -137,18 +116,23 @@ class YandexDiskBackupAgent(BackupAgent):
         self._backup_folder = resolve_base_path(config)
         self._disk_info_cache: tuple[dict[str, Any], datetime] | None = None
         self._cache_lock = asyncio.Lock()
+        # backup_id -> file name, filled by listing and uploading
+        self._filenames: dict[str, str] = {}
 
     async def _get_access_token(self) -> str:
         """Return the current access token, refreshing it if needed.
 
         Raises:
             BackupAgentError: If the token cannot be used
+            BackupAgentUnreachableError: If the token cannot be refreshed
         """
         manager = self._config.get(RUNTIME_TOKEN_MANAGER)
         if manager is None:
             return str(self._config[CONF_TOKEN])
         try:
             return str(await manager.async_get_access_token())
+        except TokenNetworkError as err:
+            raise BackupAgentUnreachableError("Cannot connect to Yandex Disk") from err
         except TokenRefreshError as err:
             raise BackupAgentError(
                 "Authentication failed. Please reconfigure."
@@ -202,7 +186,7 @@ class YandexDiskBackupAgent(BackupAgent):
             filename = await self._resolve_filename(backup_id)
             if filename is None:
                 _LOGGER.error("Backup not found: %s", backup_id)
-                raise BackupAgentError(f"Backup {backup_id} not found")
+                raise BackupNotFound(f"Backup {backup_id} not found")
 
             remote_path = join_filename(self._backup_folder, filename)
             client = await self._get_client()
@@ -211,7 +195,7 @@ class YandexDiskBackupAgent(BackupAgent):
             return self._download_stream(download_url, backup_id)
         except NotFoundError as err:
             _LOGGER.error("Backup not found: %s", backup_id)
-            raise BackupAgentError(f"Backup {backup_id} not found") from err
+            raise BackupNotFound(f"Backup {backup_id} not found") from err
         except YaDiskConnectionError as err:
             _LOGGER.error("Connection error during download: %s", err)
             raise BackupAgentUnreachableError("Cannot connect to Yandex Disk") from err
@@ -254,9 +238,12 @@ class YandexDiskBackupAgent(BackupAgent):
 
             _LOGGER.info("Downloaded backup %s", backup_id)
 
+        except aiohttp.ClientError as err:
+            _LOGGER.error("Connection error during download: %s", err)
+            raise BackupAgentUnreachableError("Cannot connect to Yandex Disk") from err
         except NotFoundError as err:
             _LOGGER.error("Backup not found: %s", backup_id)
-            raise BackupAgentError(f"Backup {backup_id} not found") from err
+            raise BackupNotFound(f"Backup {backup_id} not found") from err
         except YaDiskConnectionError as err:
             _LOGGER.error("Connection error during download: %s", err)
             raise BackupAgentUnreachableError("Cannot connect to Yandex Disk") from err
@@ -353,26 +340,28 @@ class YandexDiskBackupAgent(BackupAgent):
                 remote_path,
                 overwrite=True,
                 spoof_user_agent=True,  # Bypass 128 KiB/s throttling for .tar.gz
+                # A retry would send only the unread rest of the stream
+                n_retries=0,
                 # Use longer timeout for large files (connect, read)
                 timeout=(30, 3600),
             )
 
             _LOGGER.debug("client.upload() completed successfully")
 
-            # Upload metadata to sidecar file
-            await self._upload_metadata(client, remote_path, backup)
-
             # Verify upload success
             try:
                 meta = await client.get_meta(remote_path)
-                if meta.size != backup.size:
-                    _LOGGER.warning(
-                        "Upload size mismatch: expected %d, got %d",
-                        backup.size,
-                        meta.size,
-                    )
             except YaDiskError as err:
                 _LOGGER.error("Upload verification failed: %s", err)
+            else:
+                if meta.size != backup.size:
+                    raise BackupAgentError(
+                        f"Upload size mismatch: expected {backup.size}, got {meta.size}"
+                    )
+
+            # Upload metadata to sidecar file
+            await self._upload_metadata(client, remote_path, backup)
+            self._filenames[backup.backup_id] = filename
 
             _LOGGER.info(
                 "Uploaded backup %s (%.2f MB)",
@@ -414,7 +403,7 @@ class YandexDiskBackupAgent(BackupAgent):
         filename = await self._resolve_filename(backup_id)
         if filename is None:
             _LOGGER.warning("Backup not found for deletion: %s", backup_id)
-            raise BackupAgentError(f"Backup {backup_id} not found")
+            raise BackupNotFound(f"Backup {backup_id} not found")
 
         remote_path = join_filename(self._backup_folder, filename)
         metadata_path = self._get_metadata_path(remote_path)
@@ -433,6 +422,8 @@ class YandexDiskBackupAgent(BackupAgent):
         except YaDiskError as err:
             _LOGGER.error("Delete failed: %s", err)
             raise BackupAgentUnreachableError(str(err)) from err
+
+        self._filenames.pop(backup_id, None)
 
         # Also try to delete the metadata sidecar file
         try:
@@ -523,6 +514,7 @@ class YandexDiskBackupAgent(BackupAgent):
                     if metadata_dict:
                         # Use metadata from sidecar file as-is, including HA's backup_id
                         backups.append(AgentBackup.from_dict(metadata_dict))
+                        self._filenames[metadata_dict["backup_id"]] = name
                         _LOGGER.debug(
                             "Loaded backup from metadata: %s (backup_id=%s, filename=%s)",
                             metadata_dict.get("name", item.name),
@@ -610,7 +602,7 @@ class YandexDiskBackupAgent(BackupAgent):
         # Resolve HA backup_id to actual filename on Yandex Disk
         filename = await self._resolve_filename(backup_id)
         if filename is None:
-            raise BackupAgentError(f"Backup {backup_id} not found")
+            raise BackupNotFound(f"Backup {backup_id} not found")
 
         remote_path = join_filename(self._backup_folder, filename)
 
@@ -653,7 +645,7 @@ class YandexDiskBackupAgent(BackupAgent):
             )
 
         except NotFoundError as err:
-            raise BackupAgentError(f"Backup {backup_id} not found") from err
+            raise BackupNotFound(f"Backup {backup_id} not found") from err
         except YaDiskConnectionError as err:
             _LOGGER.error("Connection error during get: %s", err)
             raise BackupAgentUnreachableError("Cannot connect to Yandex Disk") from err
@@ -734,6 +726,11 @@ class YandexDiskBackupAgent(BackupAgent):
         except YaDiskError as err:
             _LOGGER.warning("Failed to load metadata from %s: %s", metadata_path, err)
             return None
+        except (aiohttp.ClientError, ValueError) as err:
+            _LOGGER.warning(
+                "Failed to download metadata from %s: %s", metadata_path, err
+            )
+            return None
 
     async def _ensure_backup_folder(self) -> None:
         """Ensure the backup folder exists on Yandex Disk.
@@ -759,9 +756,15 @@ class YandexDiskBackupAgent(BackupAgent):
 
         Returns:
             The filename on Yandex Disk, or None if not found
+
+        Raises:
+            BackupAgentUnreachableError: If Yandex Disk is unreachable
         """
+        if (cached := self._filenames.get(backup_id)) is not None:
+            return cached
         try:
             client = await self._get_client()
+            names: set[str] = set()
             async for item in client.listdir(self._backup_folder):  # type: ignore[attr-defined]
                 # Skip non-files and metadata files
                 if getattr(item, "type", None) != "file":
@@ -773,6 +776,7 @@ class YandexDiskBackupAgent(BackupAgent):
                 # Check if this is a backup file
                 if not self._is_backup_file(name):
                     continue
+                names.add(name)
 
                 # Load metadata from sidecar to check backup_id
                 try:
@@ -787,6 +791,9 @@ class YandexDiskBackupAgent(BackupAgent):
                     )
                     return name
 
+            # A backup without a sidecar is listed under its file name
+            if backup_id in names:
+                return backup_id
             _LOGGER.warning("Could not resolve backup_id %s to filename", backup_id)
             return None
 
@@ -795,7 +802,7 @@ class YandexDiskBackupAgent(BackupAgent):
             return None
         except YaDiskError as err:
             _LOGGER.error("Error resolving backup_id %s: %s", backup_id, err)
-            return None
+            raise BackupAgentUnreachableError("Cannot connect to Yandex Disk") from err
 
     async def _get_disk_info_cached(self) -> dict[str, Any]:
         """Get disk info with caching to reduce API calls.

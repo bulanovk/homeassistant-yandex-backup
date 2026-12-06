@@ -13,6 +13,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Validate with hassfest
+        uses: home-assistant/actions/hassfest@master
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -56,12 +59,10 @@ jobs:
       - name: Type check with mypy
         run: |
           mypy custom_components/yandex_disk_backup/
-        continue-on-error: true
 
       - name: Lint with pylint
         run: |
           pylint custom_components/yandex_disk_backup/ --disable=C0103,R0903,R0913,W0511
-        continue-on-error: true
 
       - name: Run tests with pytest
         run: |
