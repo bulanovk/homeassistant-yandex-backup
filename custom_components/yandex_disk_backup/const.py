@@ -27,13 +27,8 @@ AUTH_METHOD_OAUTH = "oauth"  # built-in app, PKCE
 
 APP_FOLDER_ROOT = "app:/"
 
-# OAuth scopes per storage mode
+# OAuth scopes for app-folder storage
 SCOPES_APP_FOLDER = ("cloud_api:disk.app_folder", "cloud_api:disk.info")
-SCOPES_DISK_FOLDER = (
-    "cloud_api:disk.info",
-    "cloud_api:disk.read",
-    "cloud_api:disk.write",
-)
 
 # Yandex OAuth endpoints
 OAUTH_TOKEN_URL = "https://oauth.yandex.ru/token"
@@ -52,17 +47,8 @@ RUNTIME_TOKEN_MANAGER = "token_manager"
 # Defaults
 DEFAULT_BACKUP_FOLDER = "/Home Assistant Backups"
 
-# Timeouts (in seconds)
-UPLOAD_TIMEOUT = 300
-DOWNLOAD_TIMEOUT = 300
-LIST_TIMEOUT = 30
-DELETE_TIMEOUT = 30
-
 # Chunk size for streaming downloads (4 MB to match HA backup patterns)
 CHUNK_SIZE = 4 * 1024 * 1024
-
-# Backup file extensions
-BACKUP_EXTENSIONS = (".tar", ".tar.gz")
 
 # Logging
 _LOGGER = getLogger(__name__)

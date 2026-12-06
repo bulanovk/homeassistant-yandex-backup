@@ -286,7 +286,8 @@ def mock_http_session():
     mock_response.content = AsyncMock()
     mock_response.content.iter_chunked = Mock(return_value=chunk_iterator())
     mock_response.__aenter__ = AsyncMock(return_value=mock_response)
-    mock_response.__aexit__ = AsyncMock()
+    # Like aiohttp, the context manager must not swallow exceptions
+    mock_response.__aexit__ = AsyncMock(return_value=False)
 
     # Create mock session
     mock_session = AsyncMock()

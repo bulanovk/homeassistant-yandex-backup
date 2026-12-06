@@ -18,7 +18,7 @@
           "token": "OAuth token"
         },
         "data_description": {
-          "token": "Token from https://oauth.yandex.ru/authorize?response_type=token&client_id=YOUR_APP_ID"
+          "token": "Token from {token_url}"
         }
       },
       "folder": {

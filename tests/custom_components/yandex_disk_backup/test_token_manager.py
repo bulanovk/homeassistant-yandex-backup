@@ -107,6 +107,17 @@ async def test_network_error_with_expired_token_raises_network_error():
 
 
 @pytest.mark.asyncio
+async def test_missing_refresh_token_starts_reauth():
+    entry = _entry(10)
+    del entry.data["refresh_token"]
+    oauth = AsyncMock()
+    with pytest.raises(TokenRefreshError):
+        await _manager(entry, oauth).async_get_access_token()
+    entry.async_start_reauth.assert_called_once()
+    oauth.refresh.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_concurrent_callers_refresh_once():
     entry = _entry(10)
     oauth = AsyncMock()

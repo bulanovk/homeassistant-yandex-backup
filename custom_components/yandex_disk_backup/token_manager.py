@@ -56,8 +56,12 @@ class TokenManager:
             expires_at = float(data.get(CONF_EXPIRES_AT, 0))
             if expires_at - self._now() >= TOKEN_REFRESH_MARGIN:
                 return str(data[CONF_TOKEN])
+            refresh_token = data.get(CONF_REFRESH_TOKEN)
+            if not refresh_token:
+                self._entry.async_start_reauth(self._hass)
+                raise TokenRefreshError("no_refresh_token")
             try:
-                token = await self._oauth.refresh(data[CONF_REFRESH_TOKEN])
+                token = await self._oauth.refresh(refresh_token)
             except (OAuthInvalidGrant, OAuthInvalidClient) as err:
                 self._entry.async_start_reauth(self._hass)
                 raise TokenRefreshError(err.code) from err

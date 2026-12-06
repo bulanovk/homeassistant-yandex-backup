@@ -3,7 +3,7 @@
   "name": "Yandex Disk Backup",
   "codeowners": ["@bulanovk"],
   "config_flow": true,
-  "dependencies": ["backup", "my"],
+  "dependencies": ["backup"],
   "documentation": "https://github.com/bulanovk/homeassistant-yandex-backup",
   "integration_type": "service",
   "iot_class": "cloud_polling",

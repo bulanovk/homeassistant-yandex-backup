@@ -44,6 +44,7 @@ from .const import (
 )
 from .paths import (
     InvalidPathError,
+    folder_for_mode,
     make_unique_id,
     resolve_base_path,
     validate_instance_folder,
@@ -75,6 +76,9 @@ STEP_CHOICE_SCHEMA = vol.Schema(
 )
 
 STEP_MANUAL_TOKEN_SCHEMA = vol.Schema({vol.Required(CONF_TOKEN): str})
+_MANUAL_TOKEN_URL = (
+    "https://oauth.yandex.ru/authorize?response_type=token&client_id=YOUR_APP_ID"
+)
 
 
 async def _async_check_access(
@@ -226,6 +230,7 @@ class YandexDiskConfigFlow(  # type: ignore[call-arg]
             step_id="manual_token",
             data_schema=STEP_MANUAL_TOKEN_SCHEMA,
             errors=errors,
+            description_placeholders={"token_url": _MANUAL_TOKEN_URL},
         )
 
     def _reconfigure_entry(self) -> config_entries.ConfigEntry | None:
@@ -297,18 +302,25 @@ class YandexDiskConfigFlow(  # type: ignore[call-arg]
                 errors[key] = "invalid_instance_folder"
 
             if not errors:
+                manual = self._auth_data.get(CONF_AUTH_METHOD) == AUTH_METHOD_MANUAL
                 try:
-                    uid = await _async_check_access(
-                        self.hass, self._auth_data[CONF_TOKEN], base_path
+                    # A manual token was already verified in async_step_manual_token.
+                    uid = (
+                        ""
+                        if manual
+                        else await _async_check_access(
+                            self.hass, self._auth_data[CONF_TOKEN], base_path
+                        )
                     )
                 except Exception as err:  # pylint: disable=broad-exception-caught
                     errors["base"] = _map_error(err)
                 else:
-                    if self._auth_data.get(CONF_AUTH_METHOD) == AUTH_METHOD_MANUAL:
-                        # Token entries keep the scheme used by the main branch.
-                        unique_id = self._auth_data[CONF_TOKEN][:8]
-                    else:
-                        unique_id = make_unique_id(uid, self._storage_mode, folder)
+                    # Token entries keep the scheme used by the main branch.
+                    unique_id = (
+                        self._auth_data[CONF_TOKEN][:8]
+                        if manual
+                        else make_unique_id(uid, self._storage_mode, folder)
+                    )
                     title = f"Yandex Disk ({folder})"
                     data = {
                         **self._auth_data,
@@ -329,7 +341,7 @@ class YandexDiskConfigFlow(  # type: ignore[call-arg]
             errors=errors,
         )
 
-    async def async_step_reconfigure(
+    async def async_step_reconfigure(  # pylint: disable=unused-argument
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Change the storage mode of an existing entry (new sign-in required)."""
@@ -404,10 +416,7 @@ class YandexDiskConfigFlow(  # type: ignore[call-arg]
         mode = entry.data.get(CONF_STORAGE_MODE)
         if mode is None:
             return
-        if mode == STORAGE_MODE_APP_FOLDER:
-            folder = entry.data.get(CONF_INSTANCE_FOLDER, "")
-        else:
-            folder = entry.data.get(CONF_BACKUP_FOLDER, DEFAULT_BACKUP_FOLDER)
+        folder = folder_for_mode(mode, entry.data)
         await self.async_set_unique_id(make_unique_id(uid, mode, folder))
         self._abort_if_unique_id_mismatch(reason="wrong_account")
 
@@ -450,7 +459,7 @@ class YandexDiskConfigFlow(  # type: ignore[call-arg]
             )
         return await self._async_start_app_oauth()
 
-    async def async_step_reauth_oauth_finish(
+    async def async_step_reauth_oauth_finish(  # pylint: disable=unused-argument
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Verify the account of the new PKCE token and store it."""

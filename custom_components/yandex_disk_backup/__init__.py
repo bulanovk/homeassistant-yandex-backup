@@ -6,6 +6,7 @@ from typing import Any
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
+from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.typing import ConfigType
 
@@ -26,13 +27,13 @@ from .const import (
 )
 from .backup import YandexDiskBackupAgent
 from .oauth import OAuthConnectionError, YandexOAuthClient
-from .paths import make_unique_id
+from .paths import folder_for_mode, make_unique_id
 from .token_manager import TokenManager, TokenNetworkError, TokenRefreshError
 
 type YandexDiskConfigEntry = ConfigEntry[dict[str, Any]]
 
 _LOGGER = logging.getLogger(__name__)
-PLATFORMS: list[str] = []
+CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 
 async def async_setup(  # pylint: disable=unused-argument
@@ -65,10 +66,7 @@ def _async_migrate_unique_id(hass: HomeAssistant, entry: ConfigEntry) -> None:
     if entry.data.get(CONF_AUTH_METHOD) == AUTH_METHOD_MANUAL:
         # Token entries keep the token-prefix unique_id; nothing to rewrite.
         return
-    if mode == STORAGE_MODE_APP_FOLDER:
-        folder = entry.data.get(CONF_INSTANCE_FOLDER, "")
-    else:
-        folder = entry.data.get(CONF_BACKUP_FOLDER, DEFAULT_BACKUP_FOLDER)
+    folder = folder_for_mode(mode, entry.data)
     uid = entry.unique_id.split(":", 1)[0]
     new_unique_id = make_unique_id(uid, mode, folder)
     if new_unique_id == entry.unique_id:
@@ -122,6 +120,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: YandexDiskConfigEntry) -
         # Store entry data for backup agent to use
         entry.runtime_data = dict(entry.data)
 
+    hass.data[DOMAIN][entry.entry_id] = YandexDiskBackupAgent(
+        hass, entry.runtime_data, entry.unique_id or ""
+    )
+
     def async_notify_backup_listeners() -> None:
         """Notify all registered backup listeners."""
         for listener in hass.data.get(DATA_BACKUP_AGENT_LISTENERS, []):
@@ -129,9 +131,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: YandexDiskConfigEntry) -
 
     # Register listener notification on entry state change
     entry.async_on_unload(entry.async_on_state_change(async_notify_backup_listeners))
-
-    # Forward entry setup to backup platform
-    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
     # Notify listeners that agents have changed
     async_notify_backup_listeners()
@@ -149,12 +148,12 @@ async def async_unload_entry(hass: HomeAssistant, entry: YandexDiskConfigEntry) 
     Returns:
         True if unload succeeded
     """
-    # Forward entry unload to backup platform
-    unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    agent = hass.data[DOMAIN].pop(entry.entry_id, None)
+    if agent is not None:
+        await agent.async_close()
 
     # Notify listeners that agents have changed
-    if unload_ok:
-        for listener in hass.data.get(DATA_BACKUP_AGENT_LISTENERS, []):
-            listener()
+    for listener in hass.data.get(DATA_BACKUP_AGENT_LISTENERS, []):
+        listener()
 
-    return unload_ok
+    return True

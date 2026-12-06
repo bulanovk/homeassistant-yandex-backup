@@ -70,6 +70,10 @@ async def _to_manual_token(flow, storage_mode):
     result = await flow.async_step_manual_token()
     assert result["type"] == FlowResultType.FORM
     assert result["step_id"] == "manual_token"
+    # The token hint in the translations is "{token_url}"
+    assert result["description_placeholders"]["token_url"].startswith(
+        "https://oauth.yandex.ru/authorize"
+    )
     return result
 
 
@@ -242,6 +246,7 @@ async def test_disk_folder_creates_entry(hass: HomeAssistant):
     assert result["data"][CONF_BACKUP_FOLDER] == DEFAULT_BACKUP_FOLDER
     assert result["data"][CONF_STORAGE_MODE] == STORAGE_MODE_DISK_FOLDER
     assert check.await_args.args[2] is None
+    check.assert_awaited_once_with(hass, "T", None)
     set_uid.assert_called_once_with("T")
 
 

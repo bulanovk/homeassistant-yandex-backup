@@ -4,7 +4,7 @@ from datetime import datetime
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
-from homeassistant.components.backup import AgentBackup
+from homeassistant.components.backup import AgentBackup, BackupNotFound
 from homeassistant.components.backup.agent import (
     BackupAgentError,
     BackupAgentUnreachableError,
@@ -74,12 +74,53 @@ async def test_upload_backup_success(
     first_call_kwargs = mock_yadisk_client.upload.call_args_list[0].kwargs
     assert first_call_kwargs.get("spoof_user_agent") is True
     assert first_call_kwargs.get("overwrite") is True
+    assert first_call_kwargs.get("n_retries") == 0
 
     # Check the second call (metadata file) contains metadata.json in the path
     second_call_args = mock_yadisk_client.upload.call_args_list[1][0]
     second_call_kwargs = mock_yadisk_client.upload.call_args_list[1].kwargs
     assert ".metadata.json" in second_call_args[1]
     assert second_call_kwargs.get("overwrite") is True
+
+
+@pytest.mark.asyncio
+async def test_upload_backup_size_mismatch_raises(backup_agent, mock_yadisk_client):
+    """Test that a truncated upload is reported as a failure."""
+    backup = AgentBackup(
+        backup_id="core.2026-01-08.tar",
+        name="core.2026-01-08.tar",
+        size=1024 * 1024,  # 1 MB
+        date=datetime.now().isoformat(),
+        addons=[],
+        database_included=False,
+        extra_metadata={},
+        folders=[],
+        homeassistant_included=True,
+        homeassistant_version="2024.1.0",
+        protected=False,
+    )
+
+    class MockStream:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            raise StopAsyncIteration
+
+    async def mock_open_stream():
+        return MockStream()
+
+    mock_yadisk_client.get_meta.side_effect = None
+    mock_yadisk_client.get_meta.return_value = Mock(size=512)
+
+    with pytest.raises(BackupAgentError, match="Upload size mismatch"):
+        await backup_agent.async_upload_backup(
+            open_stream=mock_open_stream,
+            backup=backup,
+        )
+
+    # Only the backup file was uploaded, not its sidecar
+    assert mock_yadisk_client.upload.call_count == 1
 
 
 @pytest.mark.asyncio
@@ -163,7 +204,7 @@ async def test_download_backup_not_found(backup_agent, mock_yadisk_client):
     """Test download with backup not found."""
     # Mock _resolve_filename to return None (backup not found)
     with patch.object(backup_agent, "_resolve_filename", return_value=None):
-        with pytest.raises(BackupAgentError, match="not found"):
+        with pytest.raises(BackupNotFound, match="not found"):
             await backup_agent.async_download_backup(HA_BACKUP_ID)
 
 
@@ -198,7 +239,7 @@ async def test_delete_backup_not_found(backup_agent, mock_yadisk_client):
     """Test delete with backup not found (raises error when filename not found)."""
     # Mock _resolve_filename to return None (backup not found)
     with patch.object(backup_agent, "_resolve_filename", return_value=None):
-        with pytest.raises(BackupAgentError, match="not found"):
+        with pytest.raises(BackupNotFound, match="not found"):
             await backup_agent.async_delete_backup(HA_BACKUP_ID)
 
 
@@ -310,7 +351,7 @@ async def test_get_backup_not_found(backup_agent, mock_yadisk_client):
     """Test getting backup that doesn't exist."""
     # Mock _resolve_filename to return None (backup not found)
     with patch.object(backup_agent, "_resolve_filename", return_value=None):
-        with pytest.raises(BackupAgentError, match=f"Backup {HA_BACKUP_ID} not found"):
+        with pytest.raises(BackupNotFound, match=f"Backup {HA_BACKUP_ID} not found"):
             await backup_agent.async_get_backup(HA_BACKUP_ID)
 
 
@@ -478,6 +519,44 @@ async def test_resolve_filename_not_found(backup_agent, mock_yadisk_client):
 
 
 @pytest.mark.asyncio
+async def test_resolve_filename_without_sidecar(backup_agent, mock_yadisk_client):
+    """Test that a backup without a sidecar resolves by its file name."""
+    list_item = Mock()
+    list_item.name = "old_backup.tar"
+    list_item.type = "file"
+
+    async def listdir_impl(path):
+        yield list_item
+
+    mock_yadisk_client.listdir = listdir_impl
+
+    with patch.object(backup_agent, "_load_metadata", return_value=None):
+        assert (
+            await backup_agent._resolve_filename("old_backup.tar") == "old_backup.tar"
+        )
+        assert await backup_agent._resolve_filename(HA_BACKUP_ID) is None
+
+
+@pytest.mark.asyncio
+async def test_resolve_filename_uses_listed_names(
+    backup_agent, mock_yadisk_client, mock_backup_metadata
+):
+    """Test that resolving after a listing does not hit Yandex Disk again."""
+    with patch.object(
+        backup_agent, "_load_metadata", return_value=mock_backup_metadata
+    ):
+        await backup_agent.async_list_backups()
+
+    async def listdir_impl(path):
+        raise AssertionError("listdir must not be called")
+        yield  # Never reached, but needed for async generator
+
+    mock_yadisk_client.listdir = listdir_impl
+
+    assert await backup_agent._resolve_filename(HA_BACKUP_ID) == "backup.tar"
+
+
+@pytest.mark.asyncio
 async def test_upload_backup_unauthorized_error(backup_agent, mock_yadisk_client):
     """Test upload with unauthorized error."""
     from yadisk.exceptions import UnauthorizedError
@@ -605,6 +684,21 @@ async def test_download_backup_connection_error(backup_agent, mock_yadisk_client
 
         with pytest.raises(BackupAgentUnreachableError):
             await backup_agent.async_download_backup(HA_BACKUP_ID)
+
+
+@pytest.mark.asyncio
+async def test_download_backup_http_error(backup_agent, mock_http_session):
+    """Test download when the HTTP request fails."""
+    import aiohttp
+
+    with patch.object(backup_agent, "_resolve_filename", return_value=BACKUP_FILENAME):
+        mock_response = mock_http_session.get.return_value
+        mock_response.raise_for_status = Mock(side_effect=aiohttp.ClientError("boom"))
+
+        stream = await backup_agent.async_download_backup(HA_BACKUP_ID)
+        with pytest.raises(BackupAgentUnreachableError):
+            async for _ in stream:
+                pass
 
 
 @pytest.mark.asyncio
@@ -751,6 +845,40 @@ async def test_load_metadata_api_error(backup_agent, mock_yadisk_client):
     assert result is None
 
 
+@pytest.mark.asyncio
+async def test_load_metadata_http_error(
+    backup_agent, mock_yadisk_client, mock_http_session
+):
+    """Test metadata loading when the download request fails."""
+    import aiohttp
+
+    mock_response = mock_http_session.get.return_value
+    mock_response.raise_for_status = Mock(
+        side_effect=aiohttp.ClientResponseError(
+            Mock(real_url="https://example.invalid/test.tar.metadata.json"),
+            (),
+            status=403,
+        )
+    )
+
+    result = await backup_agent._load_metadata(mock_yadisk_client, "/folder/test.tar")
+
+    assert result is None
+
+
+@pytest.mark.asyncio
+async def test_load_metadata_invalid_json(
+    backup_agent, mock_yadisk_client, mock_http_session
+):
+    """Test metadata loading when the sidecar is truncated."""
+    mock_response = mock_http_session.get.return_value
+    mock_response.text = AsyncMock(return_value='{"backup_id": ')
+
+    result = await backup_agent._load_metadata(mock_yadisk_client, "/folder/test.tar")
+
+    assert result is None
+
+
 def test_get_metadata_path(backup_agent):
     """Test metadata path generation."""
     path = backup_agent._get_metadata_path("/folder/backup.tar")
@@ -867,7 +995,7 @@ async def test_upload_backup_with_suggested_filename(backup_agent, mock_yadisk_c
     backup = AgentBackup(
         backup_id="abc123",
         name="Automatic backup 2025.12.0 2026-01-12_10.30",
-        size=1024,
+        size=1024 * 1024,  # matches the get_meta fixture
         date=datetime.now().isoformat(),
         addons=[],
         database_included=False,
@@ -1046,6 +1174,8 @@ async def test_two_app_agents_list_only_own_folder(hass, mock_yadisk_client):
         return listdir
 
     mock_yadisk_client.listdir = make_listdir()
+    # No sidecars: listing falls back to the file metadata
+    mock_yadisk_client.get_download_link.side_effect = NotFoundError("Not found")
     home = _app_agent(hass, mock_yadisk_client, "home")
     testing = _app_agent(hass, mock_yadisk_client, "testing")
 
@@ -1118,4 +1248,20 @@ async def test_token_refresh_error_becomes_backup_agent_error(hass, mock_yadisk_
     }
     agent = YandexDiskBackupAgent(hass, config, "uid")
     with pytest.raises(BackupAgentError, match="Authentication failed"):
+        await agent.async_list_backups()
+
+
+@pytest.mark.asyncio
+async def test_token_network_error_becomes_unreachable(hass):
+    from custom_components.yandex_disk_backup.const import RUNTIME_TOKEN_MANAGER
+    from custom_components.yandex_disk_backup.token_manager import TokenNetworkError
+
+    config = {
+        CONF_TOKEN: "A",
+        CONF_STORAGE_MODE: "app_folder",
+        CONF_INSTANCE_FOLDER: "home",
+        RUNTIME_TOKEN_MANAGER: _FakeManager([TokenNetworkError("network_error")]),
+    }
+    agent = YandexDiskBackupAgent(hass, config, "uid")
+    with pytest.raises(BackupAgentUnreachableError):
         await agent.async_list_backups()

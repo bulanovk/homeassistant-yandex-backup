@@ -130,6 +130,11 @@ async def test_diagnostics_with_backup_count(
 
     mock_yadisk_client.get_meta.side_effect = mock_get_meta
 
+    # No sidecar: listing falls back to the file metadata
+    from yadisk.exceptions import NotFoundError
+
+    mock_yadisk_client.get_download_link.side_effect = NotFoundError("Not found")
+
     diagnostics = await async_get_config_entry_diagnostics(hass, config_entry)
 
     assert "backup_count" in diagnostics
